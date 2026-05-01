@@ -1,51 +1,138 @@
-# Setup Guide — Playwright QA (CLI Variant)
+# Setup Guide — QA Agent
 
-This skill automates QA testing using `playwright-cli` bash commands (headed browser) and Supabase MCP. Before using, configure the placeholders below for your project.
+How to install the QA Agent skill into a project you want to test.
 
 ## Prerequisites
 
-1. **`playwright-cli`** installed globally: `npm install -g playwright-cli`
-2. **Supabase MCP server** configured in your Claude Code MCP settings
-3. A Supabase project with auth enabled
+- [Claude Code](https://claude.ai/code) with an active subscription
+- `playwright-cli` installed globally:
+  ```bash
+  npm install -g playwright-cli
+  ```
+- GitHub MCP configured in your Claude Code MCP settings
 
-## Configuration
+## Step 1 — Install the skill
 
-Replace all `{PLACEHOLDER}` tokens in the skill files:
+Copy the `qa-agent/` folder into your project's `.claude/skills/` directory:
 
-| Placeholder | Where to Find | Example |
-|-------------|---------------|---------|
-| `{SUPABASE_PROJECT_ID}` | Supabase dashboard → Settings → General | `abcdefghijklmnop` |
-| `{TEST_EMAIL}` | Choose any email for your test user | `playwright-e2e@yourapp.test` |
-| `{TEST_PASSWORD}` | Choose a password (avoid `!`, `\`, `$`) | `TestPassword2025` |
-| `{PROD_URL}` | Your production URL | `https://www.yourapp.com` |
+```bash
+cp -r path/to/Playwright-Agent .claude/skills/qa-agent
+```
 
-### Files to update:
+Your project structure should look like:
 
-1. **`SKILL.md`** — Configuration table, base URL
-2. **`references/provision.md`** — All SQL/API calls
-3. **`references/cleanup.md`** — All SQL calls
+```
+your-project/
+├── .claude/
+│   └── skills/
+│       └── qa-agent/
+│           ├── SKILL.md
+│           ├── SETUP.md
+│           └── references/
+├── src/
+├── package.json
+└── qa-agent.config.json   ← you'll create this next
+```
 
-### Customize for your schema:
+## Step 2 — Create qa-agent.config.json
 
-1. **`references/provision.md`** — Add your tables to the reset SQL block and profile creation
-2. **`references/cleanup.md`** — Add your tables to the cleanup SQL block (delete in dependency order)
-3. **`SKILL.md`** — Update the route detection mapping and expected elements tables
+Create `qa-agent.config.json` at your **project root** and commit it. This file is safe to commit — it contains no credentials, only references to environment variable names.
 
-## Installation
+Start from the template that matches your app:
 
-1. Copy the `playwright-qa-cli/` folder into `.claude/skills/` in your project
-2. Replace all placeholders listed above
-3. Customize the SQL in `provision.md` and `cleanup.md` for your database schema
-4. Update route mappings in `SKILL.md` for your app's pages
+### No authentication
 
-## Usage
+```json
+{
+  "baseUrl": "http://localhost:3000",
+  "github": {
+    "owner": "your-github-username",
+    "repo": "your-repo-name"
+  },
+  "auth": {
+    "strategy": "none"
+  },
+  "techStack": ["nextjs", "typescript"],
+  "sourceDir": "src"
+}
+```
 
-Once installed, trigger with natural language:
-- "QA this change"
-- "Verify this bug exists"
-- "Check if the fix works"
-- "Run playwright QA CLI on /dashboard"
+### Form login (email + password)
 
-## MCP vs CLI Variant
+```json
+{
+  "baseUrl": "http://localhost:3000",
+  "github": {
+    "owner": "your-github-username",
+    "repo": "your-repo-name"
+  },
+  "auth": {
+    "strategy": "form",
+    "loginUrl": "/login",
+    "emailEnvVar": "QA_TEST_EMAIL",
+    "passwordEnvVar": "QA_TEST_PASSWORD"
+  },
+  "techStack": ["nextjs", "react", "typescript"],
+  "sourceDir": "src"
+}
+```
 
-This is the **CLI variant** — it uses `playwright-cli` bash commands and opens a visible browser window. If you prefer headless testing via Playwright MCP tools, use the `playwright-qa` skill instead.
+See [references/config-schema.md](references/config-schema.md) for all fields and options.
+
+## Step 3 — Set credentials (form auth only)
+
+If `auth.strategy` is `"form"`, create a test account in your app and export its credentials:
+
+```bash
+export QA_TEST_EMAIL=qa-test@yourapp.local
+export QA_TEST_PASSWORD=TestPassword2025
+```
+
+Add these to your shell profile or `.env.local` (never commit them).
+
+> **Password note:** Avoid `!`, `\`, `$` — these characters cause issues with playwright-cli and curl.
+
+## Step 4 — Add data-testid attributes
+
+The agent builds stable selectors from `data-testid` attributes in your source. Without them it falls back to fragile snapshot refs.
+
+Read [references/naming-conventions.md](references/naming-conventions.md) for the full convention. In short:
+
+```
+data-testid="[component]-[element]"
+```
+
+Start by adding them to the forms and buttons on the pages you plan to test:
+
+```html
+<input   data-testid="login-form-email" />
+<input   data-testid="login-form-password" />
+<button  data-testid="login-form-submit">Sign in</button>
+```
+
+You don't need full coverage before using the agent — add them incrementally as you test.
+
+## Step 5 — Run the agent
+
+1. Start your app locally
+2. Open a Claude Code session in your project directory
+3. Trigger the skill with natural language:
+
+```
+Reproduce this bug: clicking Save on /settings doesn't persist the email change
+```
+
+```
+QA /dashboard/invoices — I think the total is wrong when there are discounts
+```
+
+The agent will read your config, scan your source, explore the page, attempt to reproduce the bug, and ask for your confirmation before creating a GitHub issue.
+
+## Checklist
+
+- [ ] `qa-agent/` folder is in `.claude/skills/`
+- [ ] `qa-agent.config.json` exists at project root with correct `baseUrl` and `github` fields
+- [ ] Credentials are exported in your shell (if `auth.strategy` is `"form"`)
+- [ ] `playwright-cli` is installed (`playwright-cli --version`)
+- [ ] GitHub MCP is configured in Claude Code settings
+- [ ] At least a few `data-testid` attributes on the page you want to test

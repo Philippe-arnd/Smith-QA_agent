@@ -1,230 +1,259 @@
 ---
-name: playwright-qa-cli
-description: "Automated QA testing using playwright-cli (CLI tool, NOT MCP tools). Provisions a test user, opens a headless browser, logs in, navigates to target pages, takes screenshots, and generates a REPORT.md. Two modes: VERIFY (reproduce a bug before fixing) and CHECK (confirm a fix works). Use this skill whenever the user says 'QA this', 'test this fix', 'verify this bug', 'smoke test', 'check if this works', 'reproduce this issue', 'run playwright QA', or 'playwright-qa-cli'. Works for any page or user flow — not limited to specific features."
-allowed-tools: Bash(playwright-cli:*), Bash(npx:playwright-cli:*)
+name: qa-agent
+description: "Autonomous QA agent using playwright-cli. Reads the codebase, explores a running local app, attempts to reproduce a bug described in plain language, then creates a structured GitHub issue after human confirmation. Trigger with: 'reproduce this bug', 'QA this URL', 'verify this issue', 'test this page', 'I think there is a bug on'."
+allowed-tools: Read, Bash, mcp__plugin_github_github__issue_write
 ---
 
-# Playwright QA (CLI Variant)
+# QA Agent
 
-Automated headless-browser QA using `playwright-cli` bash commands. Provisions a test user, logs in, navigates to target pages, screenshots each step, generates REPORT.md, cleans up.
+Autonomous bug reproduction and GitHub issue creation using `playwright-cli`.
 
-## CRITICAL: No MCP Tools
+## CRITICAL: playwright-cli only
 
-Do NOT use any `mcp__plugin_playwright_playwright__*` tools. Use ONLY `playwright-cli` bash commands via the Bash tool. If `playwright-cli` is not found, STOP and ask user to install — do NOT fall back to MCP tools.
+Do NOT use `mcp__plugin_playwright_playwright__*` tools. Use ONLY `playwright-cli` bash commands via the Bash tool. If `playwright-cli` is not found, **STOP** and tell the user:
 
-## PATH Setup — REQUIRED
+```
+playwright-cli is not installed. Run: npm install -g playwright-cli
+```
 
-**Prefix EVERY `playwright-cli` bash command** with:
+## PATH setup — prefix EVERY playwright-cli command
+
 ```bash
 export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli ...
 ```
 
+## Trigger phrases
+
+Use this skill when the user says: "reproduce this bug", "QA this", "verify this issue", "test this page", "I think there's a bug on", "check if this works".
+
 ## Parameters
 
-| Parameter | Default | Example | Description |
-|-----------|---------|---------|-------------|
-| `base` | `prod` | `local` | `prod` = `{PROD_URL}`, `local` = `http://localhost:3000` |
-| `mode` | `check` | `verify` | `verify` = reproduce bug, `check` = confirm fix |
-| `url` | auto-detect | `/dashboard/receipts` | Page to test |
-| `change_description` | from git diff | `"Fixed receipt overflow"` | What to verify |
-| `ticket_id` | none | `PROJ-165` | Ticket ID (folder naming) |
-| `skip_cleanup` | `false` | `true` | Keep test user alive |
+| Parameter | Description | Example |
+|-----------|-------------|---------|
+| `url` | Page to test (path or full URL) | `/dashboard` |
+| `bug` | Bug description in plain language | "clicking Save doesn't update the email" |
 
-## Configuration
+If `url` is missing, ask before proceeding. If `bug` is missing, complete Phase 1 first then ask — seeing the page often helps the user articulate the bug.
 
-| Setting | Value |
-|---------|-------|
-| **Test Email** | `{TEST_EMAIL}` |
-| **Test Password** | `{TEST_PASSWORD}` |
-| **Supabase Project ID** | `{SUPABASE_PROJECT_ID}` |
-| **Viewport** | `1440x900` |
+---
 
-> **SETUP REQUIRED**: See `SETUP.md` for how to configure these values for your project.
+## Phase 0: Setup
 
-**Password note:** Avoids `!`, `\`, `$` — `playwright-cli fill` escapes shell-special characters.
+### Read config
 
-## Execution Flow
+Read `qa-agent.config.json` from the project root. If not found, **STOP**:
 
 ```
-Phase 1:   Setup (mkdir screenshots, detect route from git diff)
-Phase 1.5: Dev server (local only — check port 3000, start if needed)
-Phase 2:   Provision test user → read references/provision.md
-Phase 3:   Login via CLI → use state-save for auth persistence
-Phase 4:   Navigate & test target page
-Phase 5:   Cleanup → read references/cleanup.md + playwright-cli close
-Phase 6:   Generate REPORT.md → read references/report-templates.md
+qa-agent.config.json not found at project root.
+Run the setup guide: read .claude/skills/qa-agent/SETUP.md
 ```
 
-## Phase 1: Setup
+Extract and store:
+- `baseUrl`
+- `github.owner`, `github.repo`
+- `auth.strategy`, `auth.loginUrl`, `auth.emailEnvVar`, `auth.passwordEnvVar`, `auth.notes`
+- `techStack`, `sourceDir` (default `"src"` if absent)
+
+See `references/config-schema.md` for full field definitions.
+
+### Read credentials (if auth.strategy is not "none")
 
 ```bash
-mkdir -p playwright-qa-screenshots/{test-name}-{mode}
+echo ${AUTH_EMAIL_VAR}     # replace with value of auth.emailEnvVar
+echo ${AUTH_PASSWORD_VAR}  # replace with value of auth.passwordEnvVar
 ```
 
-`{test-name}` = kebab-case from ticket ID or change description. `{mode}` = `-verify` or `-check`.
+If either is empty, **STOP** and tell the user which variables to set.
 
-**Route detection** (if no `url` param): run `git diff --name-only HEAD`, map files to routes.
-
-Configure the route mapping table below for your project:
-
-| File Pattern | Route |
-|-------------|-------|
-| `app/dashboard/**` | `/dashboard` |
-| Default | `/` |
-
-## Phase 1.5: Dev Server (Local Only)
-
-Skip if `base=prod`. Check `lsof -ti:3000`. If no server, start `npm run dev` in background, poll until ready (max 30s). Set `WE_STARTED_SERVER` flag for cleanup.
-
-## Phase 2: Provision Test User
-
-**Read `references/provision.md` and follow it exactly.** It contains the complete Admin API flow, reset SQL, business profile creation, and verification.
-
-## Phase 3: Login via Playwright CLI
-
-### Open browser and navigate
+### Scan for data-testid attributes
 
 ```bash
-export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli open "{base_url}/sign-in"
+grep -r 'data-testid=' {sourceDir}/ \
+  --include="*.tsx" --include="*.jsx" --include="*.vue" --include="*.html" \
+  -h 2>/dev/null | grep -o 'data-testid="[^"]*"' | sort -u
+```
+
+Store the results. These are the stable selectors to prefer during Phase 2.
+
+### Read key route files
+
+Identify 2–3 source files relevant to the target URL. For Next.js: the `app/` or `pages/` file for that route. For React Router: the component mapped to that path.
+
+Read them to understand: what the page does, what components are rendered, what data-testid attributes exist in the template.
+
+---
+
+## Phase 1: Explore
+
+### Open the app
+
+```bash
+export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli open "{baseUrl}"
 export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli resize 1440 900
-export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli screenshot --filename=playwright-qa-screenshots/{test-name}/01-sign-in-page.png
+export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli screenshot --filename=qa-screenshots/00-baseline.png
 export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli snapshot
 ```
 
-### Find element refs and fill login form
+### Login (if auth.strategy is not "none")
 
-Read the snapshot output to find element refs (e.g., `e93` for Email, `e99` for Password, `e104` for Sign In). Refs change between pages — always snapshot before interacting.
+**Read `references/auth-patterns.md`** and follow the section matching `auth.strategy`.
 
-```bash
-export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli fill {email-ref} "{TEST_EMAIL}"
-export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli fill {password-ref} "{TEST_PASSWORD}"
-export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli click {submit-ref}
-```
+If login fails, **STOP** and report the failure. Do not proceed to Phase 2.
 
-### Wait for navigation and verify
-
-After clicking login, wait for the page to settle before taking a snapshot. Use `eval` to check readiness instead of a blind sleep:
+### Navigate to target URL
 
 ```bash
-export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli eval "() => new Promise(r => setTimeout(r, 3000))"
+export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli goto "{baseUrl}{targetUrl}"
+export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli eval "() => new Promise(r => setTimeout(r, 2000))"
 export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli snapshot
-export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli screenshot --filename=playwright-qa-screenshots/{test-name}/02-after-login.png
+export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli screenshot --filename=qa-screenshots/01-target-page.png
 ```
 
-**Why 3s here:** Auth redirects involve a server round-trip + client-side redirect chain. This is one of the few places a timed wait is appropriate because there's no single DOM element that reliably signals "auth complete + redirect finished."
+Report briefly to the user: what sections you see, what interactive elements are present, any anomalies visible at first glance.
 
-### Verify redirect target
+---
 
-| URL Contains | Meaning | Action |
-|-------------|---------|--------|
-| `/dashboard` | Login succeeded | Continue to Phase 4 |
-| `/verify-email` | Missing `email_verified_at` | Fix via provision.md Step D, retry |
-| `/sign-in` | Login failed | Recreate user via Admin API |
+## Phase 2: Reproduce
 
-### Save auth state (optional but recommended)
+**Read `references/cli-patterns.md`** for detailed interaction patterns (waiting strategies, forms, dialogs, scrolling).
 
-If you'll navigate multiple pages, save auth state to skip re-login on session loss:
+### Parse the bug description
+
+Break the user's description into discrete, executable steps. Example:
+
+> "clicking Save on /settings doesn't update the email"
+
+→ Steps:
+1. Locate the email input on the settings page
+2. Change the email to a new value
+3. Click Save
+4. Verify whether the change persisted (reload page, check field value)
+
+### Execute each step
+
+**Golden rule: always `snapshot` before interacting with a new page or after significant DOM changes.** Element refs change — re-snapshot after navigation, dialog open/close, or tab switch.
+
+For each step:
+
+1. Snapshot to get current element refs
+2. Perform the interaction — **prefer `data-testid` selectors** (stable) over snapshot refs (fragile):
 
 ```bash
-export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli state-save playwright-qa-screenshots/{test-name}/auth-state.json
+# Preferred — data-testid via run-code:
+export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli run-code "async (page) => {
+  await page.locator('[data-testid=\"settings-form-email\"]').fill('new@example.com');
+}"
+
+# Fallback — snapshot ref (use only if no data-testid available):
+export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli fill {ref} "new@example.com"
 ```
 
-Restore later with `playwright-cli state-load` if the session drops.
-
-## Phase 4: Navigate & Test
-
-**Read `references/cli-patterns.md` for detailed interaction patterns** (waiting, forms, dialogs, file uploads, scrolling, error checking). The patterns below are a summary.
-
-### Navigate to target page
+3. Wait for the result — use eval-based waits, not blind sleep (see cli-patterns.md):
 
 ```bash
-export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli goto "{base_url}{target_route}"
-```
-
-### Wait for page to load
-
-Use `eval` to wait for a meaningful signal rather than a blind sleep:
-
-```bash
-# Wait for network idle (no pending fetches for 500ms)
-export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli eval "() => new Promise(resolve => { let timer; const check = () => { timer = setTimeout(resolve, 500); }; const observer = new PerformanceObserver(() => { clearTimeout(timer); check(); }); observer.observe({entryTypes: ['resource']}); check(); })"
-```
-
-If that's too complex for the situation, a simple 2-3s wait is acceptable — just document why:
-
-```bash
-# Simple wait — acceptable when page has heavy async rendering
 export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli eval "() => new Promise(r => setTimeout(r, 2000))"
 ```
 
-### Snapshot + screenshot
+4. Screenshot the result:
 
 ```bash
-export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli snapshot
-export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli screenshot --filename=playwright-qa-screenshots/{test-name}/03-target-page.png
+export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli screenshot --filename=qa-screenshots/02-step-description.png
 ```
 
-### Mode-specific testing
+5. Check for errors after each significant action:
 
-**verify mode**: Reproduce bug steps from ticket using CLI commands. Screenshot each step. Check `playwright-cli console error` for JS errors. Verdict: "Bug confirmed" or "Not reproducible".
+```bash
+export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli console error
+export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli network
+```
 
-**check mode**: Inspect snapshot for error indicators. Verify expected UI elements are present. Run change-specific checks. Check console for errors.
+### Screenshot naming
 
-### Expected elements by route
+```
+qa-screenshots/
+├── 00-baseline.png
+├── 01-target-page.png
+├── 02-{step-description}.png
+├── 03-{step-description}.png
+└── ...
+```
 
-Configure this table for your project:
+---
 
-| Route | Expected Elements |
-|-------|-------------------|
-| `/dashboard` | Main content area, navigation |
-| `/sign-in` | Login form |
+## Phase 3: Validate — human checkpoint
 
-### Key interaction commands
+**Always stop here. Never create a GitHub issue without explicit user confirmation.**
 
-| Action | Command |
-|--------|---------|
-| Click element | `playwright-cli click {ref}` |
-| Fill input | `playwright-cli fill {ref} "text"` |
-| Type text (keystroke) | `playwright-cli type "text"` |
-| Select dropdown | `playwright-cli select {ref} "value"` |
-| Upload file | `playwright-cli upload "/absolute/path/to/file"` |
-| Check checkbox | `playwright-cli check {ref}` |
-| Press key | `playwright-cli press Enter` / `press Tab` / `press Escape` |
-| Scroll down | `playwright-cli mousewheel 0 500` |
-| Full-page screenshot | `playwright-cli screenshot --full-page --filename=...` |
-| Check JS errors | `playwright-cli console error` |
-| Check network | `playwright-cli network` |
-| Accept dialog | `playwright-cli dialog-accept` |
-| Dismiss dialog | `playwright-cli dialog-dismiss` |
-| Evaluate JS | `playwright-cli eval "() => document.title"` |
+Present a summary in this format:
 
-**Golden rule:** Always `snapshot` before interacting with a new page. Element refs are page-specific and change after navigation or significant DOM updates.
+```
+─────────────────────────────────────────
+Bug: [user's original description]
+URL: [page tested]
 
-## Phase 5: Cleanup
+Steps taken:
+  1. [what you did]
+  2. [what you did]
+  3. [what you did]
 
-**Read `references/cleanup.md` and execute the SQL** via `mcp__plugin_supabase_supabase__execute_sql`. Then:
+Observed:  [what actually happened]
+Expected:  [what should have happened]
+
+Console errors: [list, or "none"]
+Network errors: [list, or "none"]
+
+Verdict: BUG CONFIRMED ✗  /  NOT REPRODUCIBLE ✓
+─────────────────────────────────────────
+Should I create a GitHub issue?
+```
+
+**If NOT REPRODUCIBLE:** explain what you tried and what you saw. Ask if the user wants to try a different approach or different steps. Do not close the browser yet.
+
+**If the user says no:** close the browser and stop.
 
 ```bash
 export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli close
 ```
 
-If `WE_STARTED_SERVER`, kill port 3000: `lsof -ti:3000 | xargs kill 2>/dev/null`
+---
 
-If skip_cleanup=true, skip the SQL cleanup but still close the browser.
+## Phase 4: Report
 
-## Phase 6: Report
+**Read `references/github-issue-template.md`** for the exact issue format.
 
-**Read `references/report-templates.md`** and generate `REPORT.md` in the screenshots folder using the Write tool.
+Build the title and body from the Phase 3 summary, then create the issue:
 
-## Error Handling
+```
+mcp__plugin_github_github__issue_write
+  owner:  {github.owner from config}
+  repo:   {github.repo from config}
+  title:  [Bug] {concise description} on {page}
+  body:   {markdown body from template}
+  labels: ["bug"]
+```
+
+**If GitHub MCP is unavailable:** write the issue body to `qa-issue-draft.md` at the project root using the Write tool, and tell the user to paste it manually.
+
+After creating the issue, close the browser:
+
+```bash
+export PATH="$HOME/.npm-global/bin:$PATH" && playwright-cli close
+```
+
+Report the issue URL to the user.
+
+---
+
+## Error handling
 
 | Scenario | Action |
 |----------|--------|
-| `playwright-cli` not found | STOP. Tell user: `npm install -g playwright-cli`. Do NOT use MCP. |
-| Stale browser session | `playwright-cli kill-all` then retry `open` |
-| Login → `/verify-email` | Fix email_verified_at (see provision.md Step D) |
-| Login → `/sign-in` | Recreate user via Admin API |
-| Element ref not found | Re-run `snapshot` — refs may have changed after DOM update |
-| Supabase MCP unavailable | Skip provisioning, ask user to log in manually |
-| Cleanup fails | Log warning, continue |
-| Page shows loading spinner | Wait with `eval`, then re-snapshot |
+| `playwright-cli` not found | STOP. Tell user: `npm install -g playwright-cli`. Do NOT use MCP playwright tools. |
+| `qa-agent.config.json` not found | STOP. Tell user to run setup: read SETUP.md |
+| Credentials env vars empty | STOP. Tell user which vars to export. |
+| Login fails (stays on login page) | STOP. Report credentials may be wrong. |
+| Login redirects to email verification | STOP. Tell user to verify the test account manually. |
+| Element ref not found | Re-snapshot — refs change after DOM updates. |
+| Stale browser session | `playwright-cli kill-all` then retry `open`. |
+| Page stuck on loading spinner | Wait with eval, then re-snapshot (see cli-patterns.md). |
+| GitHub MCP unavailable | Write issue body to `qa-issue-draft.md` instead. |
